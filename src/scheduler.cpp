@@ -44,6 +44,7 @@ std::string Scheduler::execute(const std::string& line) {
     const auto& cmd = args[0];
     std::unique_lock<std::mutex> lock(mutex_);
     if (cmd == "PING" && args.size() == 1) return "OK PONG";
+    if(cmd == "HELP" && args.size() == 1) return "OK COMMANDS PING LIST STATS STATUS SUBMIT FAULT RESET HELP";
     if (cmd == "LIST" && args.size() == 1) {
         std::string result = "OK";
         for (const auto& [id, robot] : robots_) result += " " + describe(id, robot);

@@ -21,6 +21,16 @@ def run(executable):
                 a.sendall(b'NG\nLIST\n')
                 assert ar.readline().strip() == b'OK PONG'
                 assert len(ar.readline().split()) == 9
+
+                # 测试 HELP 正常指令
+                assert ask(a, ar, 'HELP') == 'OK COMMANDS PING LIST STATS STATUS SUBMIT FAULT RESET HELP'
+
+                # 测试 HELP 携带多余参数
+                assert ask(a, ar, 'HELP R1') == 'ERR SYNTAX'
+
+                # 测试指令大小写
+                assert ask(a, ar, 'help') == 'ERR SYNTAX'
+
                 assert ask(a, ar, 'SUBMIT R1 W001 PORT1 CHAMBER1') == 'OK TASK 1'
                 # Wait until the single worker takes R1, then fill the one-slot queue.
                 deadline = time.monotonic() + 2
