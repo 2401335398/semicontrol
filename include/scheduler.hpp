@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 #include "logger.hpp"
+#include <set>
 
 namespace semi {
 
@@ -42,6 +43,18 @@ private:
 
     // 日志对象引用
     Logger& logger_;
+
+    // 晶圆信息
+    struct Wafer {
+        std::string location;     // 当前所在位置
+        std::string reserved_to;  // 已预订的目标位置
+    };
+
+    // 晶圆编号 -> 晶圆信息
+    std::map<std::string, Wafer> wafers_;
+
+    // 设备中所有合法的存放位置
+    std::set<std::string> positions_;
 
     struct Robot {
         State state = State::Idle;
