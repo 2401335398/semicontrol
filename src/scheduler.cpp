@@ -5,8 +5,14 @@
 #include <utility>
 
 namespace semi {
-Scheduler::Scheduler(std::size_t robots, std::size_t workers, std::size_t capacity, int delay_ms)
-    : capacity_(capacity), delay_ms_(delay_ms) {
+Scheduler::Scheduler(std::size_t robots,
+                     std::size_t workers,
+                     std::size_t capacity,
+                     int delay_ms,
+                     Logger& logger)
+    : logger_(logger),
+      capacity_(capacity),
+      delay_ms_(delay_ms) {
     if (!robots || !workers || !capacity || delay_ms < 0) throw std::invalid_argument("invalid scheduler configuration");
     for (std::size_t i = 1; i <= robots; ++i) robots_.emplace("R" + std::to_string(i), Robot{});
     try {
@@ -59,15 +65,34 @@ std::string Scheduler::execute(const std::string& line) {
     auto& r = it->second;
     if (cmd == "STATUS") return "OK " + describe(it->first, r);
     if (cmd == "FAULT") {
-        if (r.state != State::Idle) return "ERR NOT_IDLE";
+        if (r.state != State::Idle)
+            return "ERR NOT_IDLE";
+
         r.state = State::Fault;
-        return "OK ALARM SIMULATED_FAULT";
-    }
+
+        lock.unlock();
+
+        logger_.warn(
+            "Robot " + args[1]
+            + " entered simulated FAULT"
+        );
+
+    return "OK ALARM SIMULATED_FAULT";
+}
     if (cmd == "RESET") {
-        if (r.state != State::Fault) return "ERR NOT_FAULT";
+        if (r.state != State::Fault)
+            return "ERR NOT_FAULT";
+
         r.state = State::Idle;
+
+        lock.unlock();
+
+        logger_.info(
+            "Robot " + args[1] + " reset"
+        );
+
         return "OK RESET";
-    }
+}
     if (args[3] == args[4]) return "ERR SAME_POSITION";
     if (r.state != State::Idle) { ++rejected_; return "ERR DEVICE_UNAVAILABLE"; }
     if (queue_.size() >= capacity_) { ++rejected_; return "ERR QUEUE_FULL"; }
@@ -80,29 +105,69 @@ std::string Scheduler::execute(const std::string& line) {
     r.last = id;
     r.result = "PENDING";
     lock.unlock();
+
+    // 新增日志
+    logger_.info(
+        "Task " + std::to_string(id)
+        + " accepted: " + args[1]
+        + " " + args[2]
+    );
+
     cv_.notify_one();
     return "OK TASK " + std::to_string(id);
 }
 void Scheduler::worker() {
     for (;;) {
         Task task;
+
         {
             std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait(lock, [this] { return stopping_ || !queue_.empty(); });
-            if (queue_.empty() && stopping_) return;
+
+            cv_.wait(lock, [this] {
+                return stopping_ || !queue_.empty();
+            });
+
+            if (queue_.empty() && stopping_)
+                return;
+
             task = std::move(queue_.front());
+
             queue_.pop_front();
-            robots_.at(task.robot).state = State::Running;
+
+            robots_.at(task.robot).state =
+                State::Running;
         }
-        // Simulated transfer: deliberately do not hold the mutex during slow I/O.
-        std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
+
+        // 新增：记录任务开始
+        logger_.info(
+            "Task " + std::to_string(task.id)
+            + " started: " + task.robot
+            + " " + task.wafer
+            + " from=" + task.from
+            + " to=" + task.to
+        );
+
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(delay_ms_)
+        );
+
         {
             std::lock_guard<std::mutex> lock(mutex_);
+
             auto& robot = robots_.at(task.robot);
+
             robot.result = "DONE";
             robot.state = State::Idle;
+
             ++completed_;
         }
+
+        // 新增：记录任务完成
+        logger_.info(
+            "Task " + std::to_string(task.id)
+            + " completed: " + task.robot
+            + " " + task.wafer
+        );
     }
 }
 }
