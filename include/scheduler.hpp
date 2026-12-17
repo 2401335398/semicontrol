@@ -84,6 +84,31 @@ private:
         std::string to;
     };
 
+    // 第22课：任务生命周期
+    enum class TaskState {
+        Queued,
+        Running,
+        Done,
+        Cancelled
+    };
+
+    // 任务记录
+    struct TaskRecord {
+        Task task;
+        TaskState state;
+    };
+
+    // 任务编号 -> 任务记录
+    std::map<std::uint64_t, TaskRecord> tasks_;
+
+    // 任务状态转字符串
+    static const char* name(TaskState state);
+
+    // 生成任务描述
+    std::string describe_task(
+        const TaskRecord& record
+    ) const;
+
     // ==============================
     // 5. 内部辅助函数
     // ==============================

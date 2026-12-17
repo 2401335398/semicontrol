@@ -4,7 +4,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
-
+#include <algorithm>
 namespace semi {
 
 // ========================================
@@ -156,6 +156,38 @@ const char* Scheduler::name(ChamberState state) {
 // 5. 设备互锁检查（第21课）
 // ========================================
 
+const char* Scheduler::name(TaskState state) {
+    switch (state) {
+
+    case TaskState::Queued:
+        return "QUEUED";
+
+    case TaskState::Running:
+        return "RUNNING";
+
+    case TaskState::Done:
+        return "DONE";
+
+    case TaskState::Cancelled:
+        return "CANCELLED";
+    }
+
+    return "UNKNOWN";
+}
+
+std::string Scheduler::describe_task(
+    const TaskRecord& record
+) const {
+
+    const auto& task = record.task;
+
+    return std::to_string(task.id)
+        + " " + name(record.state)
+        + " " + task.robot
+        + " " + task.wafer
+        + " " + task.from
+        + " " + task.to;
+}
 bool Scheduler::transfer_allowed(
     const std::string& position
 ) const {
@@ -229,11 +261,11 @@ std::string Scheduler::execute(
     // ------------------------------------
 
     if (cmd == "HELP" && args.size() == 1) {
-
-        return "OK COMMANDS PING LIST STATS STATUS "
-               "SUBMIT FAULT RESET HELP LOCATE "
-               "CHAMBER SETCHAMBER";
-    }
+    return "OK COMMANDS PING LIST STATS STATUS "
+           "SUBMIT FAULT RESET HELP LOCATE "
+           "CHAMBER SETCHAMBER TASK HISTORY CANCEL";
+}
+    
 
     // ------------------------------------
     // 7.4 LIST：查询所有机器人
@@ -294,6 +326,144 @@ std::string Scheduler::execute(
 
         return "OK " + it->first
             + " " + name(it->second);
+    }
+
+    // 查询单个任务
+    if (cmd == "TASK" && args.size() == 2) {
+
+        std::uint64_t id;
+
+        try {
+            std::size_t end = 0;
+
+            if (args[1].find_first_not_of(
+                    "0123456789"
+                ) != std::string::npos) {
+                return "ERR INVALID_ID";
+            }
+
+            id = std::stoull(args[1], &end);
+
+            if (end != args[1].size() || id == 0) {
+                return "ERR INVALID_ID";
+            }
+
+        } catch (const std::invalid_argument&) {
+            return "ERR INVALID_ID";
+
+        } catch (const std::out_of_range&) {
+            return "ERR INVALID_ID";
+        }
+
+        auto it = tasks_.find(id);
+
+        if (it == tasks_.end()) {
+            return "ERR NO_TASK";
+        }
+
+        return "OK TASK " + describe_task(it->second);
+    }
+
+    // 查询最近接受的20个任务
+    if (cmd == "HISTORY" && args.size() == 1) {
+
+        std::string result = "OK HISTORY";
+
+        std::size_t count = 0;
+
+        for (auto it = tasks_.rbegin();
+            it != tasks_.rend() && count < 20;
+            ++it, ++count) {
+
+            result += " | "
+                + describe_task(it->second);
+        }
+
+        return result;
+    }
+
+        if (cmd == "CANCEL" && args.size() == 2) {
+
+        // 1. 解析任务编号
+        std::uint64_t id;
+
+        try {
+            std::size_t end = 0;
+
+            if (args[1].find_first_not_of(
+                    "0123456789"
+                ) != std::string::npos) {
+                return "ERR INVALID_ID";
+            }
+
+            id = std::stoull(args[1], &end);
+
+            if (end != args[1].size() || id == 0) {
+                return "ERR INVALID_ID";
+            }
+
+        } catch (const std::invalid_argument&) {
+            return "ERR INVALID_ID";
+
+        } catch (const std::out_of_range&) {
+            return "ERR INVALID_ID";
+        }
+
+        // 2. 查找任务记录
+        auto it = tasks_.find(id);
+
+        if (it == tasks_.end()) {
+            return "ERR NO_TASK";
+        }
+
+        auto& record = it->second;
+
+        // 3. 只有排队任务允许取消
+        if (record.state != TaskState::Queued) {
+            return "ERR NOT_QUEUED";
+        }
+
+        // 4. 在任务队列中查找该任务
+        auto qit = std::find_if(
+            queue_.begin(),
+            queue_.end(),
+            [id](const Task& task) {
+                return task.id == id;
+            }
+        );
+
+        if (qit == queue_.end()) {
+            return "ERR INTERNAL_STATE";
+        }
+
+        // 5. 获取任务相关的机器人和晶圆
+        auto& robot = robots_.at(record.task.robot);
+
+        auto& wafer = wafers_.at(record.task.wafer);
+
+        // 6. 从等待队列删除任务
+        queue_.erase(qit);
+
+        // 7. 恢复机器人状态
+        robot.state = State::Idle;
+        robot.result = "CANCELLED";
+
+        // 8. 解除晶圆和目标位置预订
+        wafer.reserved_to.clear();
+
+        // 9. 更新任务历史记录
+        record.state = TaskState::Cancelled;
+
+        // 10. 释放锁
+        lock.unlock();
+
+        // 11. 记录取消日志
+        logger_.info(
+            "Task " + std::to_string(id)
+            + " cancelled"
+        );
+
+        return "OK CANCELLED " + std::to_string(id);
     }
 
     // ------------------------------------
@@ -363,12 +533,22 @@ std::string Scheduler::execute(
         //
         // 后续加入任务历史后再进行精细化管理。
 
-        for (const auto& [id, robot] : robots_) {
+        // 精确检查与当前腔室相关的搬运任务
+    for (const auto& [id, record] : tasks_) {
 
-            if (robot.state == State::Running) {
-                return "ERR CHAMBER_BUSY";
-            }
+        if (record.state != TaskState::Queued &&
+            record.state != TaskState::Running) {
+            continue;
         }
+
+        const auto& task = record.task;
+
+        if (task.from == args[1] ||
+            task.to == args[1]) {
+
+            return "ERR CHAMBER_BUSY";
+        }
+    }
 
         // 第五步：检查状态转换是否合法
         //
@@ -582,16 +762,31 @@ std::string Scheduler::execute(
 
     const auto id = next_id_;
 
-    // 将任务加入队列
-    queue_.push_back(
-        Task{
-            id,
-            args[1],
-            args[2],
-            args[3],
-            args[4]
-        }
+    // 创建任务对象
+    Task task{
+        id,
+        args[1],
+        args[2],
+        args[3],
+        args[4]
+    };
+
+    // 创建任务历史记录
+    tasks_.emplace(
+        id,
+        TaskRecord{task, TaskState::Queued}
     );
+
+    // 将任务加入等待队列
+    try {
+        queue_.push_back(task);
+    } catch (...) {
+
+        // 如果入队失败，撤销任务记录
+        tasks_.erase(id);
+
+        throw;
+    }
 
     // 预订目标位置
     wafer.reserved_to.swap(target);
@@ -657,6 +852,10 @@ void Scheduler::worker() {
             robots_.at(task.robot).state =
                 State::Running;
 
+            // 第22课：更新任务记录
+            tasks_.at(task.id).state =
+                TaskState::Running;
+
             // 晶圆进入机器人
             wafers_.at(task.wafer).location =
                 "ROBOT:" + task.robot;
@@ -706,6 +905,10 @@ void Scheduler::worker() {
 
             // 完成任务数量加一
             ++completed_;
+
+            // 第22课：任务执行完成
+            tasks_.at(task.id).state =
+                TaskState::Done;
         }
 
         // --------------------------------
