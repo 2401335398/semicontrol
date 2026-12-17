@@ -51,6 +51,8 @@ private:
         State state = State::Idle;
         std::uint64_t last = 0;
         std::string result = "NONE";
+        // 第23课：当前设备报警
+        std::string alarm = "NONE";
     };
 
     // ==============================
@@ -82,15 +84,24 @@ private:
         std::string wafer;
         std::string from;
         std::string to;
+
+        bool simulate_timeout = false;
     };
 
     // 第22课：任务生命周期
-    enum class TaskState {
-        Queued,
-        Running,
-        Done,
-        Cancelled
-    };
+    // 任务生命周期
+enum class TaskState {
+    Queued,
+    Running,
+    Done,
+    Cancelled,
+
+    // 第23课：等待故障恢复
+    RecoveryRequired,
+
+    // 第23课：异常任务已结束
+    Failed
+};
 
     // 任务记录
     struct TaskRecord {
@@ -175,6 +186,11 @@ private:
 
     bool stopping_ = false;
 
+    // 第23课：当前隔离的超时模拟任务编号
+    // 0 表示不存在隔离任务
+    // 由 mutex_ 保护
+    std::uint64_t timeout_task_ = 0;
+    
     // ==============================
     // 10. 任务统计
     // ==============================
