@@ -18,6 +18,12 @@ add_executable(semicontrol
 )
 
 target_link_libraries(semicontrol PRIVATE scheduler)
+# 第25课：添加模拟设备控制器
+target_sources(
+    scheduler
+    PRIVATE
+    src/device_controller.cpp
+)
 target_compile_options(semicontrol PRIVATE -Wall -Wextra -Wpedantic)
 include(CTest)
 if(BUILD_TESTING)

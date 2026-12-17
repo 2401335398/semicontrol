@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "logger.hpp"
-
+#include "device_controller.hpp"
 namespace semi {
 
 class Scheduler {
@@ -79,14 +79,16 @@ private:
     // ==============================
 
     struct Task {
-        std::uint64_t id;
-        std::string robot;
-        std::string wafer;
-        std::string from;
-        std::string to;
 
-        bool simulate_timeout = false;
-    };
+    std::uint64_t id;
+    std::string robot;
+    std::string wafer;
+    std::string from;
+    std::string to;
+
+    // 第25课：设备模拟运行模式
+    DeviceMode mode = DeviceMode::Normal;
+};
 
     // 第22课：任务生命周期
     // 任务生命周期
@@ -151,6 +153,9 @@ enum class TaskState {
 
     Logger& logger_;
 
+    // 第25课：模拟设备控制器
+    DeviceController device_controller_;
+
     // ==============================
     // 7. 并发控制
     // ==============================
@@ -189,8 +194,13 @@ enum class TaskState {
     // 第23课：当前隔离的超时模拟任务编号
     // 0 表示不存在隔离任务
     // 由 mutex_ 保护
-    std::uint64_t timeout_task_ = 0;
+    // std::uint64_t timeout_task_ = 0;
     
+    // 第25课：当前需要隔离的异常任务
+    // 0 表示不存在隔离任务
+    // 由 mutex_ 保护
+    std::uint64_t recovery_task_ = 0;
+
     // ==============================
     // 10. 任务统计
     // ==============================

@@ -176,9 +176,9 @@ const char* Scheduler::name(TaskState state) {
     case TaskState::Failed:
         return "FAILED";
 
-    return "UNKNOWN";
-    }
     
+    }
+    return "UNKNOWN";
 }
 
 std::string Scheduler::describe_task(
@@ -463,8 +463,8 @@ std::string Scheduler::execute(
 
         // 如果取消的是尚未运行的超时模拟任务
         // 则解除隔离状态
-        if (timeout_task_ == id) {
-            timeout_task_ = 0;
+        if (recovery_task_ == id) {
+            recovery_task_ = 0;
         }
 
         // 10. 释放锁
@@ -487,7 +487,7 @@ std::string Scheduler::execute(
     if (cmd == "SETCHAMBER" && args.size() == 3) {
 
         // 异常任务隔离期间禁止修改腔室状态
-        if (timeout_task_ != 0) {
+        if (recovery_task_ != 0) {
             return "ERR RECOVERY_REQUIRED";
         }
         
@@ -624,7 +624,8 @@ std::string Scheduler::execute(
     (cmd == "SUBMIT" &&
      (args.size() == 5 ||
       (args.size() == 6 &&
-       args[5] == "TIMEOUT")))
+       (args[5] == "TIMEOUT" ||
+        args[5] == "FAULT"))))
 
 )) {
     return "ERR SYNTAX";
@@ -656,8 +657,8 @@ std::string Scheduler::execute(
 
         // 1. 检查机器人是否存在待恢复任务
         if (r.state != State::Fault ||
-            timeout_task_ == 0 ||
-            r.last != timeout_task_) {
+            recovery_task_ == 0 ||
+            r.last != recovery_task_) {
 
             return "ERR NO_RECOVERY";
         }
@@ -693,7 +694,7 @@ std::string Scheduler::execute(
         record.state = TaskState::Failed;
 
         // 7. 解除异常任务隔离
-        timeout_task_ = 0;
+        recovery_task_ = 0;
 
         // 注意：机器人仍然处于 Fault
         // 报警仍然保留，等待 RESET
@@ -760,8 +761,8 @@ std::string Scheduler::execute(
         }
 
         // 尚未恢复业务数据，不允许复位
-        if (timeout_task_ != 0 &&
-            r.last == timeout_task_) {
+        if (recovery_task_ != 0 &&
+            r.last == recovery_task_) {
 
             return "ERR RECOVERY_REQUIRED";
         }
@@ -781,32 +782,45 @@ std::string Scheduler::execute(
         return "OK RESET";
 }
 
-    // 第23课：存在隔离任务时禁止提交新任务
-    if (timeout_task_ != 0) {
-        return "ERR RECOVERY_REQUIRED";
+// 第25课：存在隔离任务时禁止提交新任务
+if (recovery_task_ != 0) {
+    return "ERR RECOVERY_REQUIRED";
+}
+
+// 默认使用正常运行模式
+DeviceMode mode = DeviceMode::Normal;
+
+// 解析第六个参数
+if (args.size() == 6) {
+
+    if (args[5] == "TIMEOUT") {
+
+        mode = DeviceMode::NoResponse;
+
+    } else {
+
+        mode = DeviceMode::Fault;
+    }
+}
+
+// 异常模拟任务必须独立运行
+if (mode != DeviceMode::Normal) {
+
+    // 检查等待队列
+    if (!queue_.empty()) {
+        return "ERR SYSTEM_BUSY";
     }
 
-    // 判断当前任务是否需要模拟超时
-    const bool simulate_timeout = args.size() == 6;
+    // 检查是否存在其他正在执行的任务
+    for (const auto& [id, robot] : robots_) {
 
-    // 超时模拟任务必须独立运行
-    if (simulate_timeout) {
+        if (robot.state == State::Queued ||
+            robot.state == State::Running) {
 
-        // 等待队列必须为空
-        if (!queue_.empty()) {
             return "ERR SYSTEM_BUSY";
         }
-
-        // 不允许存在其他正在执行的任务
-        for (const auto& [id, robot] : robots_) {
-
-            if (robot.state == State::Queued ||
-                robot.state == State::Running) {
-
-                return "ERR SYSTEM_BUSY";
-            }
-        }
     }
+}
 
     // ====================================
     // 7.14 SUBMIT：提交晶圆搬运任务
@@ -912,7 +926,7 @@ std::string Scheduler::execute(
         args[2],
         args[3],
         args[4],
-        simulate_timeout
+        mode
     };
 
     // 创建任务历史记录
@@ -942,8 +956,10 @@ std::string Scheduler::execute(
     r.last = id;
     r.result = "PENDING";
     // 如果是超时模拟任务，则开启任务隔离
-    if (simulate_timeout) {
-        timeout_task_ = id;
+    // 超时或故障模拟任务开启隔离
+    if (mode != DeviceMode::Normal) {
+
+        recovery_task_ = id;
     }
     // 释放调度器锁
     lock.unlock();
@@ -1025,50 +1041,78 @@ void Scheduler::worker() {
         // --------------------------------
 
         // 注意：这里没有持有调度器互斥锁
-        std::this_thread::sleep_for(
-            std::chrono::milliseconds(delay_ms_)
-        );
+// --------------------------------
+// 8.3 调用模拟设备控制器
+// --------------------------------
 
-        // 第23课：模拟设备响应超时
-    if (task.simulate_timeout) {
+// 最大等待时间比正常模拟耗时多200ms
+const int timeout_ms = delay_ms_ + 200;
 
-        {
-            // 保护所有共享数据
-            std::lock_guard<std::mutex> lock(mutex_);
+// 执行模拟设备动作
+// 注意：此时没有持有 Scheduler 的互斥锁
+const auto result = device_controller_.transfer(
+    delay_ms_,
+    timeout_ms,
+    task.mode
+);
 
-            auto& robot = robots_.at(task.robot);
-            auto& wafer = wafers_.at(task.wafer);
-            auto& record = tasks_.at(task.id);
+// --------------------------------
+// 第25课：处理设备异常
+// --------------------------------
 
-            // 1. 机器人进入故障状态
-            robot.state = State::Fault;
+if (result != DeviceResult::Done) {
 
-            // 2. 保存任务执行结果
-            robot.result = "TIMEOUT";
+    // 判断异常类型
+    const bool timeout =
+        result == DeviceResult::Timeout;
 
-            // 3. 设置设备报警
-            robot.alarm = "TRANSFER_TIMEOUT";
+    // 根据异常类型确定任务结果
+    const char* reason =
+        timeout ? "TIMEOUT" : "DEVICE_FAULT";
 
-            // 4. 晶圆实际位置无法确认
-            wafer.location = "UNKNOWN";
+    // 根据异常类型确定报警信息
+    const char* alarm =
+        timeout ? "TRANSFER_TIMEOUT"
+                : "TRANSFER_FAULT";
 
-            // 注意：暂时不清除 reserved_to
-            // 保留目标位置的资源预订
+    {
+        // 保护共享业务数据
+        std::lock_guard<std::mutex> lock(mutex_);
 
-            // 5. 任务进入等待恢复状态
-            record.state = TaskState::RecoveryRequired;
-        }
+        auto& robot = robots_.at(task.robot);
+        auto& wafer = wafers_.at(task.wafer);
+        auto& record = tasks_.at(task.id);
 
-        // 6. 记录错误日志
-        logger_.error(
-            "Task " + std::to_string(task.id)
-            + " TRANSFER_TIMEOUT: " + task.robot
-            + " " + task.wafer
-        );
+        // 1. 机器人进入故障状态
+        robot.state = State::Fault;
 
-        // 7. 跳过正常任务完成逻辑
-        continue;
+        // 2. 保存设备执行结果
+        robot.result = reason;
+
+        // 3. 保存报警信息
+        robot.alarm = alarm;
+
+        // 4. 晶圆位置暂时无法确定
+        wafer.location = "UNKNOWN";
+
+        // 5. 保留目标位置预订
+
+        // 6. 任务进入等待恢复状态
+        record.state =
+            TaskState::RecoveryRequired;
     }
+
+    // 7. 记录异常日志
+    logger_.error(
+        "Task " + std::to_string(task.id)
+        + " " + alarm
+        + ": " + task.robot
+        + " " + task.wafer
+    );
+
+    // 8. 跳过正常完成逻辑
+    continue;
+}
 
         // --------------------------------
         // 8.4 搬运完成，更新共享数据
