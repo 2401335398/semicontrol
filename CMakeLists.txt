@@ -1,33 +1,157 @@
+
 cmake_minimum_required(VERSION 3.16)
+
 project(SemiControl LANGUAGES CXX)
+
+# ==================== C++标准 ====================
+
 set(CMAKE_CXX_STANDARD 17)
+
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 set(CMAKE_CXX_EXTENSIONS OFF)
+
 find_package(Threads REQUIRED)
+
+# ==================== 原有Scheduler库 ====================
+
 add_library(scheduler
+
     src/scheduler.cpp
+
     src/logger.cpp
 )
-target_include_directories(scheduler PUBLIC include)
-target_link_libraries(scheduler PUBLIC Threads::Threads)
-target_compile_options(scheduler PRIVATE -Wall -Wextra -Wpedantic)
+
+target_include_directories(
+    scheduler PUBLIC include
+)
+
+target_link_libraries(
+    scheduler PUBLIC Threads::Threads
+)
+
+target_compile_options(
+    scheduler PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
+# ==================== 原有TCP服务器 ====================
 
 add_executable(semicontrol
+
     src/main.cpp
+
     src/config.cpp
 )
 
-target_link_libraries(semicontrol PRIVATE scheduler)
-# 第25课：添加模拟设备控制器
-target_sources(
-    scheduler
-    PRIVATE
-    src/device_controller.cpp
+target_link_libraries(
+    semicontrol PRIVATE scheduler
 )
-target_compile_options(semicontrol PRIVATE -Wall -Wextra -Wpedantic)
+
+target_compile_options(
+    semicontrol PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
+# ==================== 第26C课：Modbus库 ====================
+
+add_library(modbus
+
+    src/modbus.cpp
+)
+
+target_include_directories(
+    modbus PUBLIC include
+)
+
+target_compile_options(
+    modbus PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
+# ==================== 第26D课：串口库 ====================
+
+add_library(serial_port
+
+    src/serial_port.cpp
+)
+
+target_include_directories(
+    serial_port PUBLIC include
+)
+
+target_compile_options(
+    serial_port PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
+# ==================== 第26E课：设备演示程序 ====================
+
+add_executable(robot_demo
+
+    tools/robot_demo.cpp
+)
+
+target_link_libraries(
+    robot_demo PRIVATE
+    modbus
+    serial_port
+    Threads::Threads
+)
+
+target_compile_options(
+    robot_demo PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
+# ==================== 自动化测试 ====================
+
 include(CTest)
+
 if(BUILD_TESTING)
-  find_package(Python3 REQUIRED COMPONENTS Interpreter)
-  add_test(NAME integration COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py $<TARGET_FILE:semicontrol>)
-  set_tests_properties(integration PROPERTIES TIMEOUT 20)
+
+    find_package(
+        Python3 REQUIRED
+        COMPONENTS Interpreter
+    )
+
+    # 原有TCP服务器集成测试
+    add_test(
+        NAME integration
+
+        COMMAND
+        ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration.py
+        $<TARGET_FILE:semicontrol>
+    )
+
+    set_tests_properties(
+        integration PROPERTIES TIMEOUT 20
+    )
+
+    # Modbus协议测试程序
+    add_executable(
+        modbus_test
+        tests/modbus_test.cpp
+    )
+
+    target_link_libraries(
+        modbus_test PRIVATE modbus
+    )
+
+    add_test(
+        NAME modbus_test
+        COMMAND modbus_test
+    )
+
+    # Python虚拟机械臂单元测试
+    add_test(
+        NAME robot_test
+
+        COMMAND
+        ${Python3_EXECUTABLE}
+        -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_robot.py
+    )
+
 endif()
