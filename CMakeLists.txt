@@ -209,3 +209,9 @@ if(BUILD_TESTING)
     endforeach()
 
 endif()
+
+# 第28课：Scheduler接入设备控制模块
+target_link_libraries(
+    scheduler PUBLIC
+    device_controller
+)

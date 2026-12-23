@@ -10,7 +10,9 @@
 #include <thread>
 #include <vector>
 #include "logger.hpp"
+#include "device_controller.hpp"
 
+#include <memory>
 namespace semi {
 
 class Scheduler {
@@ -20,7 +22,8 @@ public:
               std::size_t workers,
               std::size_t capacity,
               int delay_ms,
-              Logger& logger);
+              Logger& logger,
+              const std::string& r1_port = "");
 
     // 析构函数
     ~Scheduler();
@@ -48,11 +51,30 @@ private:
         std::uint64_t last = 0;
         std::string result = "NONE";
     };
+    // R1的串口资源
+    std::unique_ptr<SerialPort> r1_port_;
 
+    // R1的设备控制器
+    std::unique_ptr<DeviceController> r1_controller_;
+
+    
     struct Task {
         std::uint64_t id;
         std::string robot, wafer, from, to;
     };
+
+    struct ExecutionResult {
+
+        // 设备是否允许重新分配
+        bool reusable;
+
+        // 本次任务的执行结果
+        std::string result;
+    }; 
+    
+    ExecutionResult execute_task(
+        const Task& task
+    );
 
     static const char* name(State state);
 
