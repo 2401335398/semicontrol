@@ -155,3 +155,57 @@ if(BUILD_TESTING)
     )
 
 endif()
+
+
+# ==================== 第27课：设备控制器 ====================
+
+add_library(device_controller
+    src/device_controller.cpp
+)
+
+target_include_directories(
+    device_controller PUBLIC include
+)
+
+target_link_libraries(
+    device_controller PUBLIC
+    modbus
+    serial_port
+    Threads::Threads
+)
+
+target_compile_options(
+    device_controller PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
+# 让原有robot_demo使用新的设备控制器
+target_link_libraries(
+    robot_demo PRIVATE
+    device_controller
+)
+
+# ==================== 设备控制集成测试 ====================
+
+if(BUILD_TESTING)
+
+    foreach(mode normal fault slow)
+
+        add_test(
+            NAME device_controller_${mode}
+
+            COMMAND
+            ${Python3_EXECUTABLE}
+            -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/sim.py
+            ${mode}
+        )
+
+        set_tests_properties(
+            device_controller_${mode}
+            PROPERTIES TIMEOUT 12
+        )
+
+    endforeach()
+
+endif()
