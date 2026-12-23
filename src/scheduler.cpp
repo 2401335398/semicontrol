@@ -158,11 +158,23 @@ Scheduler::~Scheduler() {
 }
 const char* Scheduler::name(State state) {
     switch (state) {
-    case State::Idle: return "IDLE";
-    case State::Queued: return "QUEUED";
-    case State::Running: return "RUNNING";
-    case State::Fault: return "FAULT";
-    }
+
+    case State::Idle:
+        return "IDLE";
+
+    case State::Queued:
+        return "QUEUED";
+
+    case State::Running:
+        return "RUNNING";
+
+    case State::Fault:
+        return "FAULT";
+
+    case State::Recovering:
+        return "RECOVERING";
+}
+
     return "UNKNOWN";
 }
 std::string Scheduler::describe(const std::string& id, const Robot& r) const {
@@ -185,15 +197,29 @@ std::string Scheduler::execute(const std::string& line) {
     if (cmd == "STATS" && args.size() == 1) {
         return "OK queued=" + std::to_string(queue_.size()) + " completed=" + std::to_string(completed_) + " rejected=" + std::to_string(rejected_);
     }
-    if (!((cmd == "STATUS" || cmd == "FAULT" || cmd == "RESET") && args.size() == 2) && !(cmd == "SUBMIT" && args.size() == 5)) return "ERR SYNTAX";
+    if (!((cmd == "STATUS" || cmd == "FAULT" || cmd == "RESET"||
+    cmd == "RECOVERY") && args.size() == 2) && !(cmd == "SUBMIT" && args.size() == 5)) return "ERR SYNTAX";
     auto it = robots_.find(args[1]);
     if (it == robots_.end()) return "ERR NO_DEVICE";
     auto& r = it->second;
+    if (cmd == "RECOVERY") {
+
+        return "OK "
+            + args[1]
+            + ":"
+            + r.recovery;
+}
     if (cmd == "STATUS") return "OK " + describe(it->first, r);
 
     if (args[1] == "R1" && r1_controller_) {
+        
+        if (
+    r.recovery == "RECOVERY_UNKNOWN" ||
+    r.recovery == "MANUAL_RECOVERY_REQUIRED"
+) {
 
-        return "ERR DEVICE_FAULT_INJECTION_UNSUPPORTED";
+    return "ERR MANUAL_RECOVERY_REQUIRED";
+}
     }
 
     if (cmd == "FAULT") {
@@ -201,7 +227,7 @@ std::string Scheduler::execute(const std::string& line) {
             return "ERR NOT_IDLE";
 
         r.state = State::Fault;
-
+        r.recovery = "NONE";
         lock.unlock();
 
         logger_.warn(
@@ -217,19 +243,90 @@ std::string Scheduler::execute(const std::string& line) {
         return "ERR DEVICE_RECOVERY_REQUIRED";
     }
 
-    if (cmd == "RESET") {
-        if (r.state != State::Fault)
-            return "ERR NOT_FAULT";
+    
+if (cmd == "RESET") {
 
-        r.state = State::Idle;
+    // ==================== 检查设备状态 ====================
 
-        lock.unlock();
+    if (r.state == State::Recovering) {
 
-        logger_.info(
-            "Robot " + args[1] + " reset"
+        return "ERR RECOVERY_IN_PROGRESS";
+    }
+
+    if (r.state != State::Fault) {
+
+        return "ERR NOT_FAULT";
+    }
+
+    // ==================== Modbus设备恢复 ====================
+
+    if (args[1] == "R1" && r1_controller_) {
+
+        // 当前只恢复通信链路仍可信的故障
+        if (
+            r.result != "FAILED" &&
+            r.result != "TIMEOUT"
+        ) {
+
+            return "ERR MANUAL_RECOVERY_REQUIRED";
+        }
+
+        // 恢复任务同样受到队列容量限制
+        if (queue_.size() >= capacity_) {
+
+            return "ERR QUEUE_FULL";
+        }
+
+        if (stopping_) {
+
+            return "ERR STOPPING";
+        }
+
+        // 创建恢复任务
+        // 使用最近一次搬运任务的编号进行关联
+        // 不分配新的搬运任务编号
+        queue_.push_back(
+            Task{
+                r.last,
+                args[1],
+                "",
+                "",
+                "",
+                TaskKind::Recovery
+            }
         );
 
-        return "OK RESET";
+        // 预占设备，防止重复恢复
+        r.state = State::Recovering;
+
+        r.recovery = "PENDING";
+
+        // 释放Scheduler锁
+        lock.unlock();
+
+        // 通知Worker
+        cv_.notify_one();
+
+        logger_.info(
+            "Recovery queued: " + args[1]
+        );
+
+        return "OK RECOVERY";
+    }
+
+    // ==================== 原有模拟设备复位 ====================
+
+    r.state = State::Idle;
+
+    r.recovery = "RECOVERED";
+
+    lock.unlock();
+
+    logger_.info(
+        "Device reset: " + args[1]
+    );
+
+    return "OK RESET";
 }
     if (args[3] == args[4]) return "ERR SAME_POSITION";
 
@@ -258,6 +355,7 @@ std::string Scheduler::execute(const std::string& line) {
     r.state = State::Queued;
     r.last = id;
     r.result = "PENDING";
+    r.recovery = "NONE";
     lock.unlock();
 
     // 新增日志
@@ -419,13 +517,149 @@ Scheduler::ExecutionResult Scheduler::execute_task(
 }
 
 
+Scheduler::ExecutionResult Scheduler::recover_device(
+    const Task& task
+) {
+
+    // ==================== 检查设备绑定 ====================
+
+    if (
+        task.robot != "R1" ||
+        !r1_controller_
+    ) {
+
+        return {
+            false,
+            "RECOVERY_UNSUPPORTED"
+        };
+    }
+
+    try {
+
+        // ==================== 1. 查询设备实际状态 ====================
+
+        auto before =
+            r1_controller_->snapshot();
+
+        logger_.info(
+            "Recovery snapshot: "
+            + task.robot
+            + " state="
+            + std::to_string(
+                static_cast<std::uint16_t>(
+                    before.state
+                )
+            )
+            + " position="
+            + std::to_string(before.position)
+            + " alarm="
+            + std::to_string(before.alarm)
+        );
+
+        // ==================== 2. 设备仍然运行 ====================
+
+        if (
+            before.state ==
+            DeviceState::Running
+        ) {
+
+            // 不强制停止，不发送RESET
+            return {
+                false,
+                "DEVICE_STILL_RUNNING"
+            };
+        }
+
+        // 当前教学设备只支持位置A和B
+        if (
+            before.position != 1 &&
+            before.position != 101
+        ) {
+
+            return {
+                false,
+                "MANUAL_RECOVERY_REQUIRED"
+            };
+        }
+
+        // ==================== 3. 设备已处于空闲 ====================
+
+        if (
+            before.state ==
+            DeviceState::Idle
+        ) {
+
+            if (before.alarm != 0) {
+
+                return {
+                    false,
+                    "MANUAL_RECOVERY_REQUIRED"
+                };
+            }
+
+            // 当前模拟器中，空闲且无报警
+            // 表示设备可以接受新任务
+            return {
+                true,
+                "RECOVERED"
+            };
+        }
+
+        // ==================== 4. 设备处于终止状态 ====================
+
+        if (
+            before.state ==
+                DeviceState::Done ||
+            before.state ==
+                DeviceState::Fault
+        ) {
+
+            // reset内部会验证：
+            // 状态为IDLE
+            // 报警码为0
+            // 当前位置未发生改变
+            r1_controller_->reset();
+
+            return {
+                true,
+                "RECOVERED"
+            };
+        }
+
+        // ==================== 5. 其他异常状态 ====================
+
+        return {
+            false,
+            "MANUAL_RECOVERY_REQUIRED"
+        };
+
+    } catch (const std::exception& e) {
+
+        logger_.error(
+            "Recovery failed: "
+            + task.robot
+            + " reason="
+            + std::string(e.what())
+        );
+
+        // 恢复过程中通信异常
+        // 不允许继续盲目发送恢复指令
+        return {
+            false,
+            "RECOVERY_UNKNOWN"
+        };
+    }
+}
+
+
+
 void Scheduler::worker() {
 
     for (;;) {
 
         Task task;
 
-        // ==================== 1. 取出任务 ====================
+        // ==================== 1. 获取任务 ====================
 
         {
             std::unique_lock<std::mutex>
@@ -437,7 +671,6 @@ void Scheduler::worker() {
                        !queue_.empty();
             });
 
-            // 关闭系统且没有剩余任务
             if (
                 queue_.empty() &&
                 stopping_
@@ -452,26 +685,94 @@ void Scheduler::worker() {
 
             queue_.pop_front();
 
-            robots_.at(task.robot).state =
-                State::Running;
+            auto& robot =
+                robots_.at(task.robot);
+
+            if (
+                task.kind ==
+                TaskKind::Transfer
+            ) {
+
+                robot.state =
+                    State::Running;
+
+            } else {
+
+                robot.state =
+                    State::Recovering;
+            }
         }
 
-        // 离开作用域，自动释放Scheduler锁
+        // ==================== 2. 执行恢复任务 ====================
+
+        if (
+            task.kind ==
+            TaskKind::Recovery
+        ) {
+
+            logger_.info(
+                "Recovery started: "
+                + task.robot
+            );
+
+            // 不持有Scheduler锁
+            auto recovery =
+                recover_device(task);
+
+            {
+                std::lock_guard<std::mutex>
+                    lock(mutex_);
+
+                auto& robot =
+                    robots_.at(task.robot);
+
+                // 单独保存恢复结果
+                robot.recovery =
+                    recovery.result;
+
+                // 根据恢复结果决定设备是否可用
+                robot.state =
+                    recovery.reusable
+                    ? State::Idle
+                    : State::Fault;
+
+                // 不修改robot.result
+                // 不修改robot.last
+                // 不增加completed_
+            }
+
+            logger_.info(
+                "Recovery finished: "
+                + task.robot
+                + " result="
+                + recovery.result
+            );
+
+            // 恢复任务已经处理完毕
+            // 返回循环等待下一项任务
+            continue;
+        }
+
+        // ==================== 3. 执行搬运任务 ====================
 
         logger_.info(
-            "Task " + std::to_string(task.id)
-            + " started: " + task.robot
-            + " " + task.wafer
-            + " from=" + task.from
-            + " to=" + task.to
+            "Task "
+            + std::to_string(task.id)
+            + " started: "
+            + task.robot
+            + " "
+            + task.wafer
+            + " from="
+            + task.from
+            + " to="
+            + task.to
         );
 
-        // ==================== 2. 执行任务 ====================
+        // 第28课实现的任务执行函数
+        auto execution =
+            execute_task(task);
 
-        // 注意：此时没有持有Scheduler的mutex
-        auto execution = execute_task(task);
-
-        // ==================== 3. 更新执行结果 ====================
+        // ==================== 4. 更新搬运结果 ====================
 
         {
             std::lock_guard<std::mutex>
@@ -488,22 +789,27 @@ void Scheduler::worker() {
                 ? State::Idle
                 : State::Fault;
 
-            // 已经确认搬运完成的任务计入完成数
+            // 新的搬运结果产生后
+            // 清除上一轮恢复操作的结果
+            robot.recovery = "NONE";
+
             if (
                 execution.result == "DONE" ||
-                execution.result == "DONE_RESET_FAILED"
+                execution.result ==
+                    "DONE_RESET_FAILED"
             ) {
 
                 ++completed_;
             }
         }
 
-        // ==================== 4. 记录日志 ====================
-
         logger_.info(
-            "Task " + std::to_string(task.id)
-            + " finished: " + task.robot
-            + " result=" + execution.result
+            "Task "
+            + std::to_string(task.id)
+            + " finished: "
+            + task.robot
+            + " result="
+            + execution.result
         );
     }
 }

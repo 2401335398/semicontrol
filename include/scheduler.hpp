@@ -40,7 +40,8 @@ private:
         Idle,
         Queued,
         Running,
-        Fault
+        Fault,
+        Recovering
     };
 
     // 日志对象引用
@@ -50,18 +51,34 @@ private:
         State state = State::Idle;
         std::uint64_t last = 0;
         std::string result = "NONE";
+         std::string recovery = "NONE";
     };
     // R1的串口资源
     std::unique_ptr<SerialPort> r1_port_;
 
     // R1的设备控制器
     std::unique_ptr<DeviceController> r1_controller_;
-
+    
+    enum class TaskKind {
+        Transfer,
+        Recovery
+    };
     
     struct Task {
-        std::uint64_t id;
-        std::string robot, wafer, from, to;
-    };
+
+    std::uint64_t id;
+
+    std::string robot;
+
+    std::string wafer;
+
+    std::string from;
+
+    std::string to;
+
+    // 默认是普通搬运任务
+    TaskKind kind = TaskKind::Transfer;
+};
 
     struct ExecutionResult {
 
@@ -73,6 +90,9 @@ private:
     }; 
     
     ExecutionResult execute_task(
+        const Task& task
+    );
+    ExecutionResult recover_device(
         const Task& task
     );
 
