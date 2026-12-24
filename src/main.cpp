@@ -140,6 +140,13 @@ int main(int argc, char** argv) {
     const char* env_port =
     std::getenv("SEMICONTROL_R1_PORT");
 
+    const char* env_interlock =
+    std::getenv("SEMICONTROL_INTERLOCK");
+
+    const bool interlock_enabled =
+        env_interlock != nullptr &&
+        std::string(env_interlock) == "1";
+
     const std::string r1_port =
     env_port ? env_port : "";
 
@@ -149,7 +156,8 @@ int main(int argc, char** argv) {
         cfg.queue_capacity,
         cfg.delay_ms,
         logger,
-        r1_port
+        r1_port,
+        interlock_enabled
     );
 
 

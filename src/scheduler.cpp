@@ -3,8 +3,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <utility>
-#include <stdexcept>
-#include <chrono>
 #include <thread>
 
 
@@ -35,11 +33,13 @@ Scheduler::Scheduler(
     std::size_t capacity,
     int delay_ms,
     Logger& logger,
-    const std::string& r1_port
+    const std::string& r1_port,
+     bool interlock_enabled
 )
     : logger_(logger),
       capacity_(capacity),
-      delay_ms_(delay_ms)
+      delay_ms_(delay_ms),
+      interlock_enabled_(interlock_enabled)
 {
 
     // ==================== 参数检查 ====================
@@ -111,6 +111,17 @@ Scheduler::Scheduler(
         logger_.info(
             "R1 connected to " + r1_port
         );
+    }
+
+    // ==================== 初始化晶圆与工位 ====================
+    if (interlock_enabled_) {
+        stations_.emplace("A", Station{"W001", 0});
+        stations_.emplace("B", Station{"", 0});
+        stations_.emplace("C", Station{"W002", 0});
+        stations_.emplace("D", Station{"", 0});
+        wafers_.emplace("W001", Wafer{"A", 0, false});
+        wafers_.emplace("W002", Wafer{"C", 0, false});
+        logger_.info("Wafer resource interlock enabled");
     }
 
     // ==================== 启动线程池 ====================
@@ -187,8 +198,48 @@ std::string Scheduler::execute(const std::string& line) {
     if (args.empty()) return "ERR EMPTY";
     const auto& cmd = args[0];
     std::unique_lock<std::mutex> lock(mutex_);
+
+    // 资源查询必须在通用设备指令参数检查之前处理。
+    if (cmd == "WAFER" || cmd == "WAFERS") {
+        if (args.size() != (cmd == "WAFER" ? 2u : 1u))
+            return "ERR SYNTAX";
+        if (!interlock_enabled_) return "ERR INTERLOCK_DISABLED";
+        if (cmd == "WAFER") {
+            auto it = wafers_.find(args[1]);
+            if (it == wafers_.end()) return "ERR NO_WAFER";
+            const auto& w = it->second;
+            return "OK " + args[1] + " position=" + w.position
+                + " reserved_by=" + std::to_string(w.reserved_by)
+                + " uncertain=" + (w.uncertain ? "1" : "0");
+        }
+        std::string response = "OK";
+        for (const auto& [id, w] : wafers_) {
+            response += " " + id + ":" + w.position + ":"
+                + std::to_string(w.reserved_by) + ":" + (w.uncertain ? "1" : "0");
+        }
+        return response;
+    }
+    if (cmd == "STATION" || cmd == "STATIONS") {
+        if (args.size() != (cmd == "STATION" ? 2u : 1u))
+            return "ERR SYNTAX";
+        if (!interlock_enabled_) return "ERR INTERLOCK_DISABLED";
+        if (cmd == "STATION") {
+            auto it = stations_.find(args[1]);
+            if (it == stations_.end()) return "ERR NO_STATION";
+            const auto& st = it->second;
+            return "OK " + args[1] + " wafer="
+                + (st.wafer.empty() ? "EMPTY" : st.wafer)
+                + " reserved_by=" + std::to_string(st.reserved_by);
+        }
+        std::string response = "OK";
+        for (const auto& [id, st] : stations_) {
+            response += " " + id + ":" + (st.wafer.empty() ? "EMPTY" : st.wafer)
+                + ":" + std::to_string(st.reserved_by);
+        }
+        return response;
+    }
     if (cmd == "PING" && args.size() == 1) return "OK PONG";
-    if(cmd == "HELP" && args.size() == 1) return "OK COMMANDS PING LIST STATS STATUS SUBMIT FAULT RESET HELP";
+    if(cmd == "HELP" && args.size() == 1) return "OK COMMANDS PING LIST STATS STATUS SUBMIT FAULT RESET RECOVERY WAFER WAFERS STATION STATIONS HELP";
     if (cmd == "LIST" && args.size() == 1) {
         std::string result = "OK";
         for (const auto& [id, robot] : robots_) result += " " + describe(id, robot);
@@ -211,40 +262,19 @@ std::string Scheduler::execute(const std::string& line) {
 }
     if (cmd == "STATUS") return "OK " + describe(it->first, r);
 
-    if (args[1] == "R1" && r1_controller_) {
-        
-        if (
-    r.recovery == "RECOVERY_UNKNOWN" ||
-    r.recovery == "MANUAL_RECOVERY_REQUIRED"
-) {
-
-    return "ERR MANUAL_RECOVERY_REQUIRED";
-}
-    }
-
     if (cmd == "FAULT") {
+        if (args[1] == "R1" && r1_controller_)
+            return "ERR DEVICE_RECOVERY_REQUIRED";
         if (r.state != State::Idle)
             return "ERR NOT_IDLE";
-
         r.state = State::Fault;
         r.recovery = "NONE";
         lock.unlock();
-
-        logger_.warn(
-            "Robot " + args[1]
-            + " entered simulated FAULT"
-        );
-
-    return "OK ALARM SIMULATED_FAULT";
-}
-
-    if (args[1] == "R1" && r1_controller_) {
-
-        return "ERR DEVICE_RECOVERY_REQUIRED";
+        logger_.warn("Robot " + args[1] + " entered simulated FAULT");
+        return "OK ALARM SIMULATED_FAULT";
     }
 
-    
-if (cmd == "RESET") {
+    if (cmd == "RESET") {
 
     // ==================== 检查设备状态 ====================
 
@@ -261,6 +291,11 @@ if (cmd == "RESET") {
     // ==================== Modbus设备恢复 ====================
 
     if (args[1] == "R1" && r1_controller_) {
+
+        if (r.recovery == "RECOVERY_UNKNOWN" ||
+            r.recovery == "MANUAL_RECOVERY_REQUIRED") {
+            return "ERR MANUAL_RECOVERY_REQUIRED";
+        }
 
         // 当前只恢复通信链路仍可信的故障
         if (
@@ -350,7 +385,15 @@ if (cmd == "RESET") {
     if (stopping_) { ++rejected_; return "ERR STOPPING"; }
     // Check and reserve the device under the same lock; no duplicate assignment.
     const auto id = next_id_;
-    queue_.push_back(Task{id, args[1], args[2], args[3], args[4]});
+    Task task{id, args[1], args[2], args[3], args[4], TaskKind::Transfer};
+    // 检查和预占必须在同一把Scheduler锁内完成。
+    auto error = check_resources(task);
+    if (!error.empty()) {
+        ++rejected_;
+        return error;
+    }
+    queue_.push_back(task);
+    reserve_resources(task);
     ++next_id_;
     r.state = State::Queued;
     r.last = id;
@@ -652,6 +695,227 @@ Scheduler::ExecutionResult Scheduler::recover_device(
 }
 
 
+std::string Scheduler::check_resources(
+    const Task& task
+) const {
+
+    // 普通模式不进行资源互锁检查
+    if (!interlock_enabled_) {
+
+        return "";
+    }
+
+    // ==================== 1. 查找晶圆 ====================
+
+    auto wafer_it =
+        wafers_.find(task.wafer);
+
+    if (wafer_it == wafers_.end()) {
+
+        return "ERR NO_WAFER";
+    }
+
+    const auto& wafer =
+        wafer_it->second;
+
+    // ==================== 2. 查找工位 ====================
+
+    auto from_it =
+        stations_.find(task.from);
+
+    auto to_it =
+        stations_.find(task.to);
+
+    if (
+        from_it == stations_.end() ||
+        to_it == stations_.end()
+    ) {
+
+        return "ERR NO_STATION";
+    }
+
+    const auto& source =
+        from_it->second;
+
+    const auto& target =
+        to_it->second;
+
+    // ==================== 3. 检查晶圆可信状态 ====================
+
+    if (wafer.uncertain) {
+
+        return "ERR WAFER_UNCERTAIN";
+    }
+
+    // ==================== 4. 检查晶圆预占 ====================
+
+    if (wafer.reserved_by != 0) {
+
+        return "ERR WAFER_RESERVED";
+    }
+
+    // ==================== 5. 检查晶圆位置 ====================
+
+    if (wafer.position != task.from) {
+
+        return "ERR WAFER_POSITION_MISMATCH";
+    }
+
+    if (source.wafer != task.wafer) {
+
+        return "ERR SOURCE_WAFER_MISMATCH";
+    }
+
+    // ==================== 6. 检查工位预占 ====================
+
+    if (source.reserved_by != 0) {
+
+        return "ERR SOURCE_RESERVED";
+    }
+
+    if (target.reserved_by != 0) {
+
+        return "ERR TARGET_RESERVED";
+    }
+
+    // ==================== 7. 检查目标工位容量 ====================
+
+    if (!target.wafer.empty()) {
+
+        return "ERR TARGET_OCCUPIED";
+    }
+
+    // 空字符串表示全部检查通过
+    return "";
+}
+
+void Scheduler::reserve_resources(
+    const Task& task
+) {
+
+    if (!interlock_enabled_) {
+
+        return;
+    }
+
+    // 预占晶圆
+    wafers_.at(task.wafer).reserved_by =
+        task.id;
+
+    // 预占源工位
+    stations_.at(task.from).reserved_by =
+        task.id;
+
+    // 预占目标工位
+    stations_.at(task.to).reserved_by =
+        task.id;
+}
+
+void Scheduler::release_resources(
+    const Task& task
+) {
+
+    if (!interlock_enabled_) {
+
+        return;
+    }
+
+    auto& wafer =
+        wafers_.at(task.wafer);
+
+    auto& source =
+        stations_.at(task.from);
+
+    auto& target =
+        stations_.at(task.to);
+
+    // 只释放属于当前任务的资源
+
+    if (wafer.reserved_by == task.id) {
+
+        wafer.reserved_by = 0;
+    }
+
+    if (source.reserved_by == task.id) {
+
+        source.reserved_by = 0;
+    }
+
+    if (target.reserved_by == task.id) {
+
+        target.reserved_by = 0;
+    }
+}
+
+
+void Scheduler::finish_resources(
+    const Task& task,
+    const std::string& result
+) {
+
+    if (!interlock_enabled_) {
+
+        return;
+    }
+
+    auto& wafer =
+        wafers_.at(task.wafer);
+
+    auto& source =
+        stations_.at(task.from);
+
+    auto& target =
+        stations_.at(task.to);
+
+    // ==================== 1. 确认搬运完成 ====================
+
+    if (
+        result == "DONE" ||
+        result == "DONE_RESET_FAILED"
+    ) {
+
+        // 更新业务资源位置
+        target.wafer = task.wafer;
+
+        source.wafer.clear();
+
+        wafer.position = task.to;
+
+        wafer.uncertain = false;
+
+        // 释放资源预占
+        release_resources(task);
+
+        return;
+    }
+
+    // ==================== 2. 确认没有启动搬运 ====================
+
+    if (result == "NOT_STARTED") {
+
+        // 晶圆仍然保留原位置
+        wafer.uncertain = false;
+
+        release_resources(task);
+
+        return;
+    }
+
+    // ==================== 3. 结果不确定 ====================
+
+    // 包括FAILED、TIMEOUT、UNKNOWN等情况
+
+    wafer.uncertain = true;
+
+    // 保留最近一次确认的位置
+    // 不将晶圆直接移动到目标工位
+
+    // 不释放晶圆预占
+    // 不释放源工位预占
+    // 不释放目标工位预占
+
+    // 等待后续业务对账和人工确认
+}
 
 void Scheduler::worker() {
 
@@ -780,6 +1044,9 @@ void Scheduler::worker() {
 
             auto& robot =
                 robots_.at(task.robot);
+
+            // 仅搬运任务更新业务资源；恢复任务不释放不确定资源。
+            finish_resources(task, execution.result);
 
             robot.result =
                 execution.result;

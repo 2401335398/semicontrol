@@ -23,7 +23,10 @@ public:
               std::size_t capacity,
               int delay_ms,
               Logger& logger,
-              const std::string& r1_port = "");
+              const std::string& r1_port = "",
+               bool interlock_enabled = false
+            );
+              
 
     // 析构函数
     ~Scheduler();
@@ -43,6 +46,28 @@ private:
         Fault,
         Recovering
     };
+    struct Station {
+
+    // 工位上记录的晶圆
+    // 空字符串表示没有晶圆
+    std::string wafer;
+
+    // 预占该工位的任务编号
+    // 0表示没有预占
+    std::uint64_t reserved_by = 0;
+};
+
+    struct Wafer {
+
+    // 最近一次确认的位置
+    std::string position;
+
+    // 预占该晶圆的任务编号
+    std::uint64_t reserved_by = 0;
+
+    // 晶圆位置是否存在不确定性
+    bool uncertain = false;
+};
 
     // 日志对象引用
     Logger& logger_;
@@ -80,6 +105,27 @@ private:
     TaskKind kind = TaskKind::Transfer;
 };
 
+    // 检查资源是否满足任务准入条件
+    std::string check_resources(
+        const Task& task
+    ) const;
+
+    // 预占任务需要的资源
+    void reserve_resources(
+        const Task& task
+    );
+
+    // 释放任务预占的资源
+    void release_resources(
+        const Task& task
+    );
+
+    // 根据执行结果更新晶圆资源
+    void finish_resources(
+        const Task& task,
+        const std::string& result
+    );
+
     struct ExecutionResult {
 
         // 设备是否允许重新分配
@@ -111,6 +157,15 @@ private:
     std::map<std::string, Robot> robots_;
     std::deque<Task> queue_;
     std::vector<std::thread> workers_;
+
+    // 是否启用晶圆资源互锁
+    const bool interlock_enabled_;
+
+    // 工位资源表
+    std::map<std::string, Station> stations_;
+
+    // 晶圆资源表
+    std::map<std::string, Wafer> wafers_;
 
     const std::size_t capacity_;
     const int delay_ms_;
