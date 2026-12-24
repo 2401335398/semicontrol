@@ -23,7 +23,7 @@ def run(executable):
                 assert len(ar.readline().split()) == 9
 
                 # 测试 HELP 正常指令
-                assert ask(a, ar, 'HELP') == 'OK COMMANDS PING LIST STATS STATUS SUBMIT FAULT RESET HELP'
+                assert ask(a, ar, 'HELP') == 'OK COMMANDS PING LIST STATS STATUS SUBMIT FAULT RESET RECOVERY WAFER WAFERS STATION STATIONS PENDING RECONCILE HELP'
 
                 # 测试 HELP 携带多余参数
                 assert ask(a, ar, 'HELP R1') == 'ERR SYNTAX'

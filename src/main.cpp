@@ -15,6 +15,7 @@
 #include "config.hpp"
 #include "logger.hpp"
 #include <filesystem>
+#include <cstdlib>
 namespace {
 volatile std::sig_atomic_t stop_requested = 0;
 void signal_handler(int) { stop_requested = 1; }
@@ -136,12 +137,27 @@ int main(int argc, char** argv) {
         std::signal(SIGINT, signal_handler);
         std::signal(SIGTERM, signal_handler);
 
+    const char* env_port =
+    std::getenv("SEMICONTROL_R1_PORT");
+
+    const char* env_interlock =
+    std::getenv("SEMICONTROL_INTERLOCK");
+
+    const bool interlock_enabled =
+        env_interlock != nullptr &&
+        std::string(env_interlock) == "1";
+
+    const std::string r1_port =
+    env_port ? env_port : "";
+
         semi::Scheduler scheduler(
         cfg.robots,
         cfg.workers,
         cfg.queue_capacity,
         cfg.delay_ms,
-        logger
+        logger,
+        r1_port,
+        interlock_enabled
     );
 
 
