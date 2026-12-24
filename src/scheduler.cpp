@@ -37,9 +37,9 @@ Scheduler::Scheduler(
      bool interlock_enabled
 )
     : logger_(logger),
+      interlock_enabled_(interlock_enabled),
       capacity_(capacity),
-      delay_ms_(delay_ms),
-      interlock_enabled_(interlock_enabled)
+      delay_ms_(delay_ms)
 {
 
     // ==================== 参数检查 ====================
@@ -199,6 +199,21 @@ std::string Scheduler::execute(const std::string& line) {
     const auto& cmd = args[0];
     std::unique_lock<std::mutex> lock(mutex_);
 
+    if (cmd == "TASK" || cmd == "TASKS") return history_.query(args);
+
+    // 第31课：与 SUBMIT 共用同一把锁。这里不进行串口操作。
+    if (cmd == "PENDING" || cmd == "RECONCILE") {
+        if (args.size() != (cmd == "PENDING" ? 2u : 5u)) return "ERR SYNTAX";
+        if (!interlock_enabled_) return "ERR INTERLOCK_DISABLED";
+        if (!robots_.count(args[1])) return "ERR NO_DEVICE";
+        if (cmd == "PENDING") return describe_pending(args[1]);
+
+        auto response = reconcile(args);
+        lock.unlock();
+        if (response.compare(0, 3, "OK ") == 0) logger_.info(response);
+        return response;
+    }
+
     // 资源查询必须在通用设备指令参数检查之前处理。
     if (cmd == "WAFER" || cmd == "WAFERS") {
         if (args.size() != (cmd == "WAFER" ? 2u : 1u))
@@ -239,7 +254,7 @@ std::string Scheduler::execute(const std::string& line) {
         return response;
     }
     if (cmd == "PING" && args.size() == 1) return "OK PONG";
-    if(cmd == "HELP" && args.size() == 1) return "OK COMMANDS PING LIST STATS STATUS SUBMIT FAULT RESET RECOVERY WAFER WAFERS STATION STATIONS HELP";
+    if(cmd == "HELP" && args.size() == 1) return "OK COMMANDS PING LIST STATS STATUS SUBMIT FAULT RESET RECOVERY WAFER WAFERS STATION STATIONS PENDING RECONCILE TASK TASKS HELP";
     if (cmd == "LIST" && args.size() == 1) {
         std::string result = "OK";
         for (const auto& [id, robot] : robots_) result += " " + describe(id, robot);
@@ -381,6 +396,11 @@ std::string Scheduler::execute(const std::string& line) {
     }
 
     if (r.state != State::Idle) { ++rejected_; return "ERR DEVICE_UNAVAILABLE"; }
+    // 设备可能已经恢复空闲，但前一笔搬运尚未完成对账。
+    if (pending_.count(args[1])) {
+        ++rejected_;
+        return "ERR RECONCILIATION_REQUIRED";
+    }
     if (queue_.size() >= capacity_) { ++rejected_; return "ERR QUEUE_FULL"; }
     if (stopping_) { ++rejected_; return "ERR STOPPING"; }
     // Check and reserve the device under the same lock; no duplicate assignment.
@@ -393,6 +413,12 @@ std::string Scheduler::execute(const std::string& line) {
         return error;
     }
     queue_.push_back(task);
+    try {
+        history_.accept(id, task.robot, task.wafer, task.from, task.to);
+    } catch (...) {
+        queue_.pop_back();
+        throw;
+    }
     reserve_resources(task);
     ++next_id_;
     r.state = State::Queued;
@@ -473,7 +499,7 @@ Scheduler::ExecutionResult Scheduler::execute_task(
                     // 搬运已经完成，但设备不能重新分配
                     return {
                         false,
-                        "DONE_RESET_FAILED"
+                        "DONE_RESET_FAILED", 0, e.what()
                     };
                 }
 
@@ -494,7 +520,7 @@ Scheduler::ExecutionResult Scheduler::execute_task(
 
                 return {
                     false,
-                    "FAILED"
+                    "FAILED", 0, result.message
                 };
 
             // ==================== 动作超时 ====================
@@ -508,7 +534,7 @@ Scheduler::ExecutionResult Scheduler::execute_task(
 
                 return {
                     false,
-                    "TIMEOUT"
+                    "TIMEOUT", 0, result.message
                 };
 
             // ==================== 未发送START ====================
@@ -522,7 +548,7 @@ Scheduler::ExecutionResult Scheduler::execute_task(
 
                 return {
                     false,
-                    "NOT_STARTED"
+                    "NOT_STARTED", 0, result.message
                 };
 
             // ==================== 结果未知 ====================
@@ -536,7 +562,7 @@ Scheduler::ExecutionResult Scheduler::execute_task(
 
                 return {
                     false,
-                    "UNKNOWN"
+                    "UNKNOWN", 0, result.message
                 };
         }
 
@@ -549,13 +575,13 @@ Scheduler::ExecutionResult Scheduler::execute_task(
 
         return {
             false,
-            "UNKNOWN"
+            "UNKNOWN", 0, e.what()
         };
     }
 
     return {
         false,
-        "UNKNOWN"
+        "UNKNOWN", 0, "unrecognized transfer status"
     };
 }
 
@@ -642,10 +668,7 @@ Scheduler::ExecutionResult Scheduler::recover_device(
 
             // 当前模拟器中，空闲且无报警
             // 表示设备可以接受新任务
-            return {
-                true,
-                "RECOVERED"
-            };
+            return {true, "RECOVERED", before.position};
         }
 
         // ==================== 4. 设备处于终止状态 ====================
@@ -663,10 +686,13 @@ Scheduler::ExecutionResult Scheduler::recover_device(
             // 当前位置未发生改变
             r1_controller_->reset();
 
-            return {
-                true,
-                "RECOVERED"
-            };
+            // 只传递经过核对的快照，不在串口线程中修改资源表。
+            const auto after = r1_controller_->snapshot();
+            if (after.state != DeviceState::Idle || after.alarm != 0 ||
+                after.position != before.position) {
+                return {false, "MANUAL_RECOVERY_REQUIRED"};
+            }
+            return {true, "RECOVERED", after.position};
         }
 
         // ==================== 5. 其他异常状态 ====================
@@ -694,6 +720,70 @@ Scheduler::ExecutionResult Scheduler::recover_device(
     }
 }
 
+
+// ==================== 第31课：晶圆位置对账 ====================
+// 调用方 execute 已持有 mutex_。仅适用本项目 A/B 单工件模拟器。
+std::string Scheduler::describe_pending(const std::string& robot) const {
+    const auto it = pending_.find(robot);
+    if (it == pending_.end()) return "OK NONE";
+
+    const auto& task = it->second.task;
+    const auto code = it->second.position_code;
+    const std::string observed = code == 1 ? "A" : code == 101 ? "B" : "UNKNOWN";
+    return "OK " + robot + " task=" + std::to_string(task.id)
+        + " wafer=" + task.wafer + " from=" + task.from + " to=" + task.to
+        + " observed=" + observed;
+}
+
+// RECONCILE R1 1 W001 B
+// 调用者确认设备恢复时读到的位置，不能任意指定新位置。
+std::string Scheduler::reconcile(const std::vector<std::string>& args) {
+    const auto& robot_id = args[1];
+    const auto& expected_id = args[2];
+    const auto& wafer_id = args[3];
+    const auto& actual = args[4];
+
+    // 1. 锁定原任务，拒绝旧命令、重复确认和错误晶圆。
+    auto it = pending_.find(robot_id);
+    if (it == pending_.end()) return "ERR NO_PENDING";
+    const auto& task = it->second.task;
+    const auto& robot = robots_.at(robot_id);
+    if (expected_id != std::to_string(task.id) || robot.last != task.id)
+        return "ERR TASK_MISMATCH";
+    if (wafer_id != task.wafer) return "ERR WAFER_MISMATCH";
+
+    // 2. RESET 入队不代表恢复成功。必须已经读到有效位置。
+    if (robot.state != State::Idle || robot.recovery != "RECOVERED" ||
+        it->second.position_code == 0) return "ERR RECOVERY_REQUIRED";
+    if (actual != task.from && actual != task.to) return "ERR INVALID_POSITION";
+    if (position_code(actual) != it->second.position_code)
+        return "ERR POSITION_MISMATCH";
+
+    // 3. 先整体校验，再做任何修改。防止只解开一部分预占。
+    auto& wafer = wafers_.at(task.wafer);
+    auto& source = stations_.at(task.from);
+    auto& target = stations_.at(task.to);
+    if (!wafer.uncertain || !task.id || wafer.reserved_by != task.id ||
+        source.reserved_by != task.id || target.reserved_by != task.id)
+        return "ERR RESERVATION_MISMATCH";
+    if (wafer.position != task.from || source.wafer != wafer_id ||
+        !target.wafer.empty()) return "ERR RESOURCE_MISMATCH";
+
+    // 4. 仍在源工位就保留原记录。已到达目标才同步两张表。
+    // 先准备返回值和新位置，提交阶段使用不抛异常的 swap。
+    auto response = "OK RECONCILED " + robot_id + " task=" + expected_id
+        + " wafer=" + wafer_id + " position=" + actual;
+    if (actual == task.to) {
+        auto new_position = actual;
+        target.wafer.swap(source.wafer);
+        wafer.position.swap(new_position);
+    }
+    wafer.uncertain = false;
+    release_resources(task);
+    pending_.erase(it);  // 释放后不再使用 task 引用
+    // 不改写原任务的 TIMEOUT/FAILED，不重复计入 completed_。
+    return response;
+}
 
 std::string Scheduler::check_resources(
     const Task& task
@@ -905,6 +995,9 @@ void Scheduler::finish_resources(
 
     // 包括FAILED、TIMEOUT、UNKNOWN等情况
 
+    // SUBMIT 已阻止本设备在对账前接收新任务。保存完整路线，
+    // 因为队列中的原 Task 即将离开 worker 的作用域。
+    pending_.emplace(task.robot, PendingTransfer{task, 0});
     wafer.uncertain = true;
 
     // 保留最近一次确认的位置
@@ -957,6 +1050,7 @@ void Scheduler::worker() {
                 TaskKind::Transfer
             ) {
 
+                history_.start(task.id);
                 robot.state =
                     State::Running;
 
@@ -999,6 +1093,13 @@ void Scheduler::worker() {
                     recovery.reusable
                     ? State::Idle
                     : State::Fault;
+
+                // 快照只能关联本次恢复对应的旧任务。失败时继续保留预占。
+                auto p = pending_.find(task.robot);
+                if (p != pending_.end() && p->second.task.id == task.id) {
+                    p->second.position_code = recovery.reusable
+                        ? recovery.recovered_position : 0;
+                }
 
                 // 不修改robot.result
                 // 不修改robot.last
@@ -1047,6 +1148,7 @@ void Scheduler::worker() {
 
             // 仅搬运任务更新业务资源；恢复任务不释放不确定资源。
             finish_resources(task, execution.result);
+            history_.finish(task.id, execution.result, execution.detail);
 
             robot.result =
                 execution.result;

@@ -18,6 +18,7 @@ find_package(Threads REQUIRED)
 add_library(scheduler
 
     src/scheduler.cpp
+    src/task_history.cpp
 
     src/logger.cpp
 )
@@ -129,6 +130,21 @@ if(BUILD_TESTING)
         integration PROPERTIES TIMEOUT 20
     )
 
+    # 第31课：虚拟串口 + TCP 端到端对账测试
+    add_test(
+        NAME reconciliation
+        COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/reconciliation.py
+                $<TARGET_FILE:semicontrol>
+    )
+    set_tests_properties(reconciliation PROPERTIES TIMEOUT 30)
+
+    add_test(NAME lifecycle COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/lifecycle.py $<TARGET_FILE:semicontrol>)
+    set_tests_properties(lifecycle PROPERTIES TIMEOUT 45)
+    set_tests_properties(integration PROPERTIES
+        ENVIRONMENT "SEMICONTROL_R1_PORT=;SEMICONTROL_INTERLOCK=0")
+
     # Modbus协议测试程序
     add_executable(
         modbus_test
@@ -198,7 +214,7 @@ if(BUILD_TESTING)
             ${Python3_EXECUTABLE}
             -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/sim.py
-            ${mode}
+            ${mode} $<TARGET_FILE:robot_demo>
         )
 
         set_tests_properties(

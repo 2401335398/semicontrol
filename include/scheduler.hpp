@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 #include "logger.hpp"
+#include "task_history.hpp"
 #include "device_controller.hpp"
 
 #include <memory>
@@ -105,6 +106,17 @@ private:
     TaskKind kind = TaskKind::Transfer;
 };
 
+    // 第31课：只保留结果不确定的原搬运任务。按设备索引，禁止覆盖。
+    // 所有读写都在 mutex_ 下进行。位置码 0 表示尚无可信的恢复快照。
+    struct PendingTransfer {
+        Task task;
+        std::uint16_t position_code = 0;
+    };
+    std::map<std::string, PendingTransfer> pending_;
+
+    std::string describe_pending(const std::string& robot) const;
+    std::string reconcile(const std::vector<std::string>& args);
+
     // 检查资源是否满足任务准入条件
     std::string check_resources(
         const Task& task
@@ -133,6 +145,10 @@ private:
 
         // 本次任务的执行结果
         std::string result;
+
+        // 仅设备恢复成功时携带模拟器的位置码
+        std::uint16_t recovered_position = 0;
+        std::string detail{};
     }; 
     
     ExecutionResult execute_task(
@@ -156,6 +172,7 @@ private:
 
     std::map<std::string, Robot> robots_;
     std::deque<Task> queue_;
+    TaskHistory history_;
     std::vector<std::thread> workers_;
 
     // 是否启用晶圆资源互锁
